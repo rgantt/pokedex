@@ -1,0 +1,15 @@
+# Rows `work checks` runs before a branch is submitted. Each budget leaves room for a cold build:
+# on the host, cold, a build of every target took 93 s and clippy 49 s; the tests run in about 5 s warm.
+# The `env` prefix: the dev shell's cc wrapper refuses to link into a cargo target directory
+# outside the Nix build tree unless purity enforcement is off and NIX_BUILD_TOP is set.
+[[check]]
+name = "clippy"
+run = "env NIX_ENFORCE_PURITY=0 NIX_BUILD_TOP=${TMPDIR:-/tmp} cargo clippy --all-targets -- -D warnings"
+budget_ms = 300000
+
+# Only the tests that need no network. validate_encounters and run_screenplays need a seeded
+# database and run in the GitHub Coverage workflow.
+[[check]]
+name = "unit"
+run = "env NIX_ENFORCE_PURITY=0 NIX_BUILD_TOP=${TMPDIR:-/tmp} cargo test --lib --bins --test test_seed"
+budget_ms = 600000

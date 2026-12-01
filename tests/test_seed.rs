@@ -341,7 +341,7 @@ fn overrides_add_evolution_trigger_detail() {
 
 #[test]
 fn drop_reference_data_clears_tables_but_preserves_collection() {
-    let mut conn = seed_fixture_db();
+    let conn = seed_fixture_db();
 
     // Add a collection entry (disable FK for test since species will be dropped)
     conn.execute_batch("PRAGMA foreign_keys=OFF;").unwrap();

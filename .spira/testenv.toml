@@ -1,0 +1,15 @@
+# Declares pokedex's gate to testenv, so `testenv --suites gate <branch> pokedex` runs gate.sh.
+image = "docker.io/library/rust:1.99.1-bookworm"
+workdir = "/work"
+timeout = 600
+ci_entry = "bash gate.sh"
+default = ["gate"]
+
+[tier.gate]
+argv = ["bash", "gate.sh"]
+timeout = 600
+
+# Compiles what the gate tests and runs no test; the harness runs it first, uncharged.
+[tier.build]
+argv = ["bash", "gate.sh", "--build-only"]
+timeout = 600

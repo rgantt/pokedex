@@ -2150,7 +2150,7 @@ pub fn get_item(conn: &Connection, item_id: i64, game_filter: Option<&str>) -> R
         "SELECT cost FROM items WHERE id = ?1",
         params![item_id],
         |row| row.get(0),
-    ).ok().and_then(|c: i64| if c > 0 { Some(c) } else { None });
+    ).ok().filter(|&c: &i64| c > 0);
 
     let short_effect: Option<String> = conn.query_row(
         "SELECT short_effect FROM item_prose WHERE item_id = ?1",

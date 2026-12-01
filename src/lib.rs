@@ -99,7 +99,7 @@ fn dispatch_pokemon(cmd: cli::PokemonCommands, conn: &rusqlite::Connection, form
         }
         cli::PokemonCommands::Show { pokemon } => commands::pokemon::show(conn, &pokemon, format)?,
         cli::PokemonCommands::Search { query, limit } => commands::pokemon::search(conn, &query, limit, format)?,
-        cli::PokemonCommands::Evolutions { pokemon } => commands::pokemon::evolutions(conn, &pokemon, format)?,
+        cli::PokemonCommands::Evolutions { pokemon, game } => commands::pokemon::evolutions(conn, &pokemon, game.as_deref(), format)?,
         cli::PokemonCommands::Forms { pokemon } => commands::pokemon::forms(conn, &pokemon, format)?,
         cli::PokemonCommands::Encounters { pokemon, game } => {
             commands::pokemon::encounters(conn, &pokemon, game.as_deref(), format)?;

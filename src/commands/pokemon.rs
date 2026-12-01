@@ -221,7 +221,7 @@ pub fn search(conn: &Connection, query: &str, limit: u64, format: &OutputFormat)
     response.print(format)
 }
 
-pub fn evolutions(conn: &Connection, pokemon: &str, format: &OutputFormat) -> Result<()> {
+pub fn evolutions(conn: &Connection, pokemon: &str, game: Option<&str>, format: &OutputFormat) -> Result<()> {
     let resolved = queries::resolve_pokemon(conn, pokemon)?;
     let (species_id, _name) = match resolved {
         Some(r) => r,
@@ -243,7 +243,27 @@ pub fn evolutions(conn: &Connection, pokemon: &str, format: &OutputFormat) -> Re
         }
     };
 
-    let chain = queries::get_evolution_chain(conn, species_id)?;
+    if let Some(g) = game {
+        validate_game_filter(conn, g, &format!("pokedex pokemon evolutions {pokemon}"))?;
+    }
+
+    let mut chain = queries::get_evolution_chain(conn, species_id)?;
+
+    if let Some(g) = game
+        && let Some(keep) = queries::game_species_ids(conn, g)?
+    {
+        if !keep.contains(&species_id) {
+            ErrorResponse::not_found(
+                &format!("'{pokemon}' is not obtainable in {g}"),
+                vec![
+                    Action::new("all_games", &format!("pokedex pokemon evolutions {pokemon}")),
+                    Action::new("encounters", &format!("pokedex pokemon encounters {pokemon}")),
+                ],
+            ).print()?;
+            return Ok(());
+        }
+        queries::prune_evolution_tree(&mut chain, &keep);
+    }
 
     fn collect_species_from_chain(node: &crate::db::models::EvolutionNode, names: &mut Vec<String>) {
         names.push(node.species_name.clone());
@@ -254,14 +274,22 @@ pub fn evolutions(conn: &Connection, pokemon: &str, format: &OutputFormat) -> Re
 
     let mut chain_species = Vec::new();
     collect_species_from_chain(&chain, &mut chain_species);
-    let actions: Vec<Action> = chain_species.iter().map(|name| {
+    let mut actions: Vec<Action> = chain_species.iter().map(|name| {
         Action::new("show", &format!("pokedex pokemon show {name}"))
     }).collect();
+    let mut cmd = format!("pokedex pokemon evolutions {pokemon}");
+    match game {
+        Some(g) => {
+            cmd.push_str(&format!(" --game={g}"));
+            actions.push(Action::new("all_games", &format!("pokedex pokemon evolutions {pokemon}")));
+        }
+        None => actions.push(Action::new("filter_game", &format!("pokedex pokemon evolutions {pokemon} --game=<game>"))),
+    }
 
     let response = Response::new(
         chain,
         actions,
-        Meta::simple(&format!("pokedex pokemon evolutions {pokemon}")),
+        Meta::simple(&cmd),
     );
     response.print(format)
 }

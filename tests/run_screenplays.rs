@@ -185,12 +185,11 @@ fn evaluate_step(step: &Step, vars: &mut HashMap<String, String>) -> StepResult 
     let stdout = String::from_utf8_lossy(&output.stdout);
 
     // Check exit code
-    if let Some(expected) = step.assert.exit_code {
-        if exit_code != expected {
-            failures.push(format!(
-                "exit_code: expected {expected}, got {exit_code}"
-            ));
-        }
+    if let Some(expected) = step.assert.exit_code
+        && exit_code != expected {
+        failures.push(format!(
+            "exit_code: expected {expected}, got {exit_code}"
+        ));
     }
 
     // Parse JSON (may fail for non-JSON output like --help)
@@ -287,19 +286,17 @@ fn evaluate_step(step: &Step, vars: &mut HashMap<String, String>) -> StepResult 
         for (path, bound) in &step.assert.array_len {
             match resolve_path(json, path) {
                 Some(Value::Array(arr)) => {
-                    if let Some(min) = bound.min {
-                        if arr.len() < min {
-                            failures.push(format!(
-                                "array_len: '{path}' length {} < min {min}", arr.len()
-                            ));
-                        }
+                    if let Some(min) = bound.min
+                        && arr.len() < min {
+                        failures.push(format!(
+                            "array_len: '{path}' length {} < min {min}", arr.len()
+                        ));
                     }
-                    if let Some(max) = bound.max {
-                        if arr.len() > max {
-                            failures.push(format!(
-                                "array_len: '{path}' length {} > max {max}", arr.len()
-                            ));
-                        }
+                    if let Some(max) = bound.max
+                        && arr.len() > max {
+                        failures.push(format!(
+                            "array_len: '{path}' length {} > max {max}", arr.len()
+                        ));
                     }
                 }
                 Some(_) => failures.push(format!("array_len: '{path}' is not an array")),

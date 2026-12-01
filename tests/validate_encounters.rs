@@ -707,7 +707,7 @@ fn collection_stats_with_game_filter() {
 fn list_collection_sort_by_dex() {
     let conn = open_test_db();
 
-    let (entries_by_id, _) = queries::list_collection(&conn, None, None, false, false, None, 50, 0, "id").unwrap();
+    let (_entries_by_id, _) = queries::list_collection(&conn, None, None, false, false, None, 50, 0, "id").unwrap();
     let (entries_by_dex, _) = queries::list_collection(&conn, None, None, false, false, None, 50, 0, "dex").unwrap();
 
     // Both should return the same count
@@ -857,7 +857,7 @@ fn evolution_actions_include_all_chain_members() {
         1 + node
             .children
             .iter()
-            .map(|c| count_nodes(c))
+            .map(count_nodes)
             .sum::<usize>()
     }
 
@@ -1090,7 +1090,7 @@ fn tyrogue_evolutions_have_stat_conditions() {
     for child in &chain.children {
         assert!(!child.methods.is_empty(), "{} should have evolution methods", child.species_name);
         let has_stat_condition = child.methods.iter().any(|m| {
-            m.trigger_detail.as_ref().map_or(false, |d| d.contains("Attack") || d.contains("Defense"))
+            m.trigger_detail.as_ref().is_some_and(|d| d.contains("Attack") || d.contains("Defense"))
         });
         assert!(has_stat_condition,
             "{} should have a method mentioning Attack/Defense conditions",
@@ -1131,7 +1131,7 @@ fn wurmple_evolution_has_personality_detail() {
     for child in &chain.children {
         assert!(!child.methods.is_empty(), "{} should have evolution methods", child.species_name);
         let has_personality = child.methods.iter().any(|m| {
-            m.trigger_detail.as_ref().map_or(false, |d| d.contains("random") || d.contains("personality"))
+            m.trigger_detail.as_ref().is_some_and(|d| d.contains("random") || d.contains("personality"))
         });
         assert!(has_personality,
             "{} should have a method mentioning random/personality",
@@ -1223,11 +1223,10 @@ fn uncatchable_encounters_filtered() {
     let resolved = queries::resolve_pokemon(&conn, "zacian").unwrap().unwrap();
     let encounters = queries::get_encounters(&conn, resolved.0, Some("sword")).unwrap();
     for enc in &encounters {
-        if let Some(ref det) = enc.details {
-            if let Some(ref note) = det.note {
-                assert!(!note.contains("Can not be caught"),
-                    "Uncatchable encounter should be filtered: {} at {}", enc.pokemon_name, enc.location);
-            }
+        if let Some(ref det) = enc.details
+            && let Some(ref note) = det.note {
+            assert!(!note.contains("Can not be caught"),
+                "Uncatchable encounter should be filtered: {} at {}", enc.pokemon_name, enc.location);
         }
     }
 }
@@ -1349,7 +1348,7 @@ fn location_encounters_exact_match_no_prefix_bleed() {
 #[test]
 fn location_encounters_empty_string_rejected() {
     let conn = open_test_db();
-    let (encounters, total) = queries::get_location_encounters(&conn, "", None, 50, 0).unwrap();
+    let (_encounters, total) = queries::get_location_encounters(&conn, "", None, 50, 0).unwrap();
     // Empty string should return no results (command layer validates, but query should also be safe)
     // If the query doesn't guard, this would return 94K+ results
     assert!(total < 100, "Empty location query should not return massive results, got {total}");

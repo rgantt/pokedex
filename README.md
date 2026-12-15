@@ -9,13 +9,13 @@ A SQLite-backed CLI for tracking your Pokémon collection across HOME-compatible
 
 ```bash
 ./install.sh                        # build + install to /usr/local/bin
-pokedex db seed                     # downloads PokeAPI + PokeDB data (~13MB), builds local DB (~47MB)
+pokedex db seed                     # downloads PokeAPI data (~13MB), adds the bundled PokeDB snapshot, builds local DB (~47MB)
 pokedex pokemon show charizard
 ```
 
 ## What's In The Database
 
-The seed command downloads from two sources automatically:
+The seed command downloads PokeAPI and loads a PokeDB snapshot bundled with the binary:
 
 **PokeAPI** (github.com/PokeAPI/pokeapi) — 118 CSV files covering:
 - 1,025 species with types, abilities, stats, evolution chains, egg groups
@@ -24,7 +24,7 @@ The seed command downloads from two sources automatically:
 - 65K encounters for Gen 1–5 games with rarity, conditions, level ranges
 - Items, natures, type matchups, pokédex entries, flavor text
 
-**PokeDB.org** — supplementary encounter data for modern games:
+**PokeDB.org** (data from https://pokedb.org, non-commercial use) — supplementary encounter data for modern games, bundled as `data/pokedb/snapshot.json.gz`:
 - 65K additional encounters covering Sword/Shield, BDSP, Legends: Arceus, Scarlet/Violet + all DLC
 - Per-game encounter metadata: SwSh weather rates, SV probability weights and terrain, PLA alpha levels
 - 73 encounter methods, 2,672 location areas

@@ -511,3 +511,56 @@ fn dispatch_db_seed_on_seeded_db() {
     let _result = pokedex::dispatch(Some(cmd), &format, &mut conn);
     // seed_cmd prints response and may exit — just verify it compiles
 }
+
+// ============================================================
+// Phase 2: PokeDB snapshot (bundled, no network)
+// ============================================================
+
+#[test]
+fn seed_loads_pokedb_gen9_encounters_from_bundled_snapshot() {
+    let conn = seed_fixture_db();
+    let scarlet_pikachu: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM encounters e \
+         JOIN versions v ON v.id = e.version_id \
+         JOIN pokemon p ON p.id = e.pokemon_id \
+         WHERE v.name = 'scarlet' AND p.name = 'pikachu'",
+        [], |row| row.get(0),
+    ).unwrap();
+    assert!(scarlet_pikachu > 0, "Scarlet Pikachu encounters come from the PokeDB snapshot");
+}
+
+#[test]
+fn seed_replaces_pokeapi_gen8_encounters_with_pokedb() {
+    // The fixture has a PokeAPI-sourced Sword encounter (location area 1, no details).
+    // PokeDB carries weather/time/rate detail for Gen 8 that PokeAPI lacks, so its rows
+    // replace PokeAPI's for Sword rather than being skipped as "already covered".
+    let conn = seed_fixture_db();
+    let pokeapi_row: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM encounters e JOIN versions v ON v.id = e.version_id \
+         WHERE v.name = 'sword' AND e.location_area_id = 1",
+        [], |row| row.get(0),
+    ).unwrap();
+    assert_eq!(pokeapi_row, 0, "PokeAPI's Sword encounter should be replaced by PokeDB's");
+
+    let sword_pikachu: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM encounters e \
+         JOIN versions v ON v.id = e.version_id \
+         JOIN pokemon p ON p.id = e.pokemon_id \
+         WHERE v.name = 'sword' AND p.name = 'pikachu'",
+        [], |row| row.get(0),
+    ).unwrap();
+    assert!(sword_pikachu > 0, "Sword Pikachu encounters come from PokeDB");
+}
+
+#[test]
+fn seed_does_not_duplicate_bundled_za_encounters_from_pokedb() {
+    let conn = seed_fixture_db();
+    let dupes: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM ( \
+         SELECT 1 FROM encounters e JOIN versions v ON v.id = e.version_id \
+         WHERE v.name = 'legends-za' \
+         GROUP BY pokemon_id, location_area_id, min_level, max_level HAVING COUNT(*) > 1)",
+        [], |row| row.get(0),
+    ).unwrap();
+    assert_eq!(dupes, 0, "Z-A encounters come from the bundled data only");
+}

@@ -213,15 +213,10 @@ pub fn seed_from_directory(conn: &mut Connection, csv_dir: &Path) -> Result<()> 
 
     tx.commit()?;
 
-    // Phase 2: Supplement with PokeDB.org encounter data (Gen 6+ games)
-    eprintln!("Downloading PokeDB.org supplementary data...");
-    match seed_pokedb_encounters(conn) {
-        Ok(()) => {}
-        Err(e) => {
-            eprintln!("Warning: Failed to load PokeDB data (non-fatal): {e:#}");
-            eprintln!("  PokeAPI data is loaded. Gen 6+ encounters will be missing.");
-        }
-    }
+    // Phase 2: Supplement with the bundled PokeDB.org snapshot (Gen 6+ games).
+    // The snapshot is compiled in, so a failure to load it is a bug, not an outage.
+    eprintln!("Loading PokeDB.org snapshot...");
+    seed_pokedb_encounters(conn)?;
 
     // Phase 3: Load bundled Legends: Z-A encounter data (scraped from Serebii)
     eprintln!("Loading Legends: Z-A encounter data...");
@@ -1454,32 +1449,220 @@ fn populate_games_from_versions(tx: &rusqlite::Transaction) -> Result<()> {
 // PokeDB.org supplementary encounter data
 // ============================================================
 
-const POKEDB_BASE: &str = "https://cdn.pokedb.org/data_export_";
+/// The PokeDB export the seed reads, cut from the pinned all-tables export by
+/// `scripts/cut_pokedb_snapshot.py` (see `data/pokedb/SOURCE.md`). The seed does
+/// not download PokeDB: its per-table CDN addresses answer 403 and the export that
+/// replaced them is addressed by content hash.
+const POKEDB_SNAPSHOT_GZ: &[u8] = include_bytes!("../../data/pokedb/snapshot.json.gz");
 
-fn fetch_pokedb_json(table: &str) -> Result<Vec<serde_json::Value>> {
-    let url = format!("{POKEDB_BASE}{table}_json");
-    let response = reqwest::blocking::get(&url)
-        .with_context(|| format!("Failed to fetch PokeDB {table}"))?;
-    let data: Vec<serde_json::Value> = response.json()
-        .with_context(|| format!("Failed to parse PokeDB {table} JSON"))?;
-    Ok(data)
+/// The snapshot's tables, with the encounter tables flattened for the seed.
+struct PokedbSnapshot {
+    locations: Vec<serde_json::Value>,
+    location_areas: Vec<serde_json::Value>,
+    encounter_methods: Vec<serde_json::Value>,
+    versions: Vec<serde_json::Value>,
+    encounters: Vec<serde_json::Value>,
+}
+
+/// Parsed once per process: the snapshot is 30 MB of JSON and a process may seed several databases.
+fn pokedb_snapshot() -> Result<&'static PokedbSnapshot> {
+    static SNAPSHOT: std::sync::OnceLock<std::result::Result<PokedbSnapshot, String>> = std::sync::OnceLock::new();
+    SNAPSHOT.get_or_init(|| parse_pokedb_snapshot().map_err(|e| format!("{e:#}")))
+        .as_ref()
+        .map_err(|e| anyhow::anyhow!("{e}"))
+}
+
+fn parse_pokedb_snapshot() -> Result<PokedbSnapshot> {
+    let reader = flate2::read::GzDecoder::new(POKEDB_SNAPSHOT_GZ);
+    let mut tables: HashMap<String, Vec<serde_json::Value>> =
+        serde_json::from_reader(reader).context("Failed to parse the bundled PokeDB snapshot")?;
+    let mut table = |name: &str| tables.remove(name)
+        .with_context(|| format!("PokeDB snapshot has no '{name}' table"));
+    let encounters = flatten_pokedb_encounters(
+        &table("encounter_tables")?,
+        &table("encounter_slots")?,
+        &table("encounter_slot_conditions")?,
+        &table("static_encounters")?,
+    );
+    Ok(PokedbSnapshot {
+        locations: table("locations")?,
+        location_areas: table("location_areas")?,
+        encounter_methods: table("encounter_methods")?,
+        versions: table("versions")?,
+        encounters,
+    })
+}
+
+/// Versions whose encounters come from bundled data (`data/za_encounters.json`),
+/// not from PokeDB; PokeDB's rows for them would duplicate the bundled ones.
+const BUNDLED_ENCOUNTER_VERSIONS: &[&str] = &["legends-za"];
+
+fn pokedb_table_version(table: &serde_json::Value) -> Option<String> {
+    let version = table["version_identifier"].as_str()?;
+    if BUNDLED_ENCOUNTER_VERSIONS.contains(&version) {
+        return None;
+    }
+    Some(match table["content_pack_version_group_identifier"].as_str() {
+        Some(pack) => format!("{pack}-{version}"),
+        None => version.to_string(),
+    })
+}
+
+/// A PokeDB rate such as "30.000" as "30" (and "7.500" as "7.5").
+fn trim_rate(rate: &str) -> String {
+    if rate.contains('.') {
+        rate.trim_end_matches('0').trim_end_matches('.').to_string()
+    } else {
+        rate.to_string()
+    }
+}
+
+fn set_str(row: &mut serde_json::Map<String, serde_json::Value>, key: &str, value: String) {
+    row.insert(key.to_string(), serde_json::Value::String(value));
+}
+
+fn set_true(row: &mut serde_json::Map<String, serde_json::Value>, key: &str) {
+    row.insert(key.to_string(), serde_json::Value::Bool(true));
+}
+
+/// Flatten PokeDB's normalized encounter tables (table -> slots -> slot conditions,
+/// plus static encounters) into one row per pokemon/area/method/version, the shape
+/// `seed_pokedb_encounter_rows` reads: `levels`, `version_identifiers`, `rate_overall`,
+/// and the per-game detail fields (`weather_*_rate`, `probability_overall`, `alpha_levels`...).
+///
+/// A table inside a DLC content pack belongs to the pack's own version
+/// (`the-isle-of-armor` + `sword` -> `the-isle-of-armor-sword`), as PokeAPI names them.
+/// Versions in `BUNDLED_ENCOUNTER_VERSIONS` are skipped: their encounters come from bundled data.
+fn flatten_pokedb_encounters(
+    tables: &[serde_json::Value],
+    slots: &[serde_json::Value],
+    slot_conditions: &[serde_json::Value],
+    static_encounters: &[serde_json::Value],
+) -> Vec<serde_json::Value> {
+    use serde_json::Value;
+
+    let table_by_id: HashMap<&str, &Value> = tables.iter()
+        .filter_map(|t| Some((t["identifier"].as_str()?, t)))
+        .collect();
+    let mut conditions_by_slot: HashMap<i64, Vec<&Value>> = HashMap::new();
+    for c in slot_conditions {
+        if let Some(id) = c["encounter_slot_id"].as_i64() {
+            conditions_by_slot.entry(id).or_default().push(c);
+        }
+    }
+
+    let mut rows = Vec::with_capacity(slots.len() + static_encounters.len());
+    for slot in slots {
+        let Some(table) = slot["encounter_table_identifier"].as_str()
+            .and_then(|id| table_by_id.get(id)) else { continue };
+        let mut row = serde_json::Map::new();
+        for key in ["pokemon_form_identifier", "note_markup"] {
+            if let Some(v) = slot.get(key) { row.insert(key.to_string(), v.clone()); }
+        }
+        for key in ["location_area_identifier", "encounter_method_identifier"] {
+            if let Some(v) = table.get(key) { row.insert(key.to_string(), v.clone()); }
+        }
+        let Some(version) = pokedb_table_version(table) else { continue };
+        row.insert("version_identifiers".into(), Value::Array(vec![Value::String(version)]));
+
+        let min = slot["min_level"].as_i64();
+        let max = slot["max_level"].as_i64();
+        if let Some(min) = min {
+            let max = max.unwrap_or(min);
+            set_str(&mut row, "levels", if min == max { min.to_string() } else { format!("{min}-{max}") });
+        }
+
+        // The slot's own rate: a percent is the overall rate, a weight is a spawn
+        // probability (normalized to percentages later), a label is a fixed-encounter word.
+        let rate = slot["rate"].as_str().map(trim_rate);
+        match (slot["rate_kind"].as_str(), rate) {
+            (Some("percent"), Some(r)) => set_str(&mut row, "rate_overall", format!("{r}%")),
+            (Some("weight"), Some(r)) => set_str(&mut row, "probability_overall", r),
+            _ => {
+                if let Some(label) = slot["rate_label"].as_str() {
+                    set_str(&mut row, "probability_overall", label.to_string());
+                }
+            }
+        }
+        // PokeDB records the alpha variant's levels on the ordinary slot.
+        if let Some(amin) = slot["alpha_min_level"].as_i64() {
+            let amax = slot["alpha_max_level"].as_i64().unwrap_or(amin);
+            set_str(&mut row, "alpha_levels", if amin == amax { amin.to_string() } else { format!("{amin}-{amax}") });
+        }
+        if slot["hidden_ability"].as_bool() == Some(true) { set_true(&mut row, "hidden_ability_possible"); }
+        if slot["is_visible"].as_bool() == Some(true) { set_true(&mut row, "visible"); }
+        if let Some(v) = slot["perfect_ivs"].as_i64() { set_str(&mut row, "max_raid_perfect_ivs", v.to_string()); }
+        if let Some(v) = slot["raid_star"].as_i64() { set_str(&mut row, "tera_raid_star_level", v.to_string()); }
+        if let Some(v) = slot["group_rate"].as_str() { set_str(&mut row, "group_rate", trim_rate(v)); }
+        if let Some(v) = slot["group_pokemon_form_identifier"].as_str() { set_str(&mut row, "group_pokemon", v.to_string()); }
+
+        let slot_id = slot["id"].as_i64().unwrap_or(-1);
+        for cond in conditions_by_slot.get(&slot_id).into_iter().flatten() {
+            let Some(name) = cond["encounter_condition_value_identifier"].as_str() else { continue };
+            let rate = cond["rate"].as_str().map(|r| {
+                let r = trim_rate(r);
+                if cond["rate_kind"].as_str() == Some("percent") { format!("{r}%") } else { r }
+            });
+            let (flag, rate_key): (Option<&str>, Option<String>) = match name {
+                "time-any" => (Some("during_any_time"), None),
+                "time-morning" => (Some("during_morning"), Some("rate_morning".into())),
+                "time-day" => (Some("during_day"), Some("rate_day".into())),
+                "time-evening" => (Some("during_evening"), None),
+                "time-night" => (Some("during_night"), Some("rate_night".into())),
+                "weather-any" => (Some("while_weather_overall"), None),
+                "weather-clear" => (Some("while_clear"), Some("weather_clear_rate".into())),
+                "weather-cloudy" => (Some("while_cloudy"), Some("weather_cloudy_rate".into())),
+                "weather-harsh-sunlight" => (Some("while_harsh_sunlight"), Some("weather_harshsunlight_rate".into())),
+                "weather-blizzard" => (Some("while_blizzard"), Some("weather_blizzard_rate".into())),
+                "weather-rain" => (None, Some("weather_rain_rate".into())),
+                "weather-thunderstorm" => (None, Some("weather_thunderstorm_rate".into())),
+                "weather-snow" => (None, Some("weather_snow_rate".into())),
+                "weather-sandstorm" => (None, Some("weather_sandstorm_rate".into())),
+                "weather-fog" => (None, Some("weather_fog_rate".into())),
+                "terrain-land" => (Some("on_terrain_land"), None),
+                "terrain-water-surface" => (Some("on_terrain_watersurface"), None),
+                "terrain-underwater" => (Some("on_terrain_underwater"), None),
+                "terrain-overland" => (Some("on_terrain_overland"), None),
+                "terrain-sky" => (Some("on_terrain_sky"), None),
+                "requirement-boulder" => (Some("boulder_required"), None),
+                _ => match name.strip_prefix("raid-star-") {
+                    Some(n) if (1..=5).contains(&n.parse::<u8>().unwrap_or(0)) => {
+                        (None, Some(format!("max_raid_rate_{n}_star")))
+                    }
+                    _ => (None, None),
+                },
+            };
+            if let Some(flag) = flag { set_true(&mut row, flag); }
+            if let (Some(key), Some(rate)) = (rate_key, rate) { set_str(&mut row, &key, rate); }
+        }
+        rows.push(Value::Object(row));
+    }
+
+    for stat in static_encounters {
+        let mut row = serde_json::Map::new();
+        for key in ["pokemon_form_identifier", "location_area_identifier", "encounter_method_identifier", "note_markup"] {
+            if let Some(v) = stat.get(key) { row.insert(key.to_string(), v.clone()); }
+        }
+        if BUNDLED_ENCOUNTER_VERSIONS.contains(&stat["version_identifier"].as_str().unwrap_or("")) { continue }
+        row.insert("version_identifiers".into(), Value::Array(vec![stat["version_identifier"].clone()]));
+        if let Some(level) = stat["level"].as_i64() { set_str(&mut row, "levels", level.to_string()); }
+        if let Some(v) = stat["perfect_ivs"].as_i64() { set_str(&mut row, "max_raid_perfect_ivs", v.to_string()); }
+        rows.push(Value::Object(row));
+    }
+    rows
 }
 
 fn seed_pokedb_encounters(conn: &mut Connection) -> Result<()> {
-    // Download all needed PokeDB tables
-    let pokedb_locations = fetch_pokedb_json("locations")?;
+    let snapshot = pokedb_snapshot()?;
+    let pokedb_locations = &snapshot.locations;
     eprintln!("  pokedb locations: {} entries", pokedb_locations.len());
-
-    let pokedb_location_areas = fetch_pokedb_json("location_areas")?;
+    let pokedb_location_areas = &snapshot.location_areas;
     eprintln!("  pokedb location_areas: {} entries", pokedb_location_areas.len());
-
-    let pokedb_methods = fetch_pokedb_json("encounter_methods")?;
+    let pokedb_methods = &snapshot.encounter_methods;
     eprintln!("  pokedb encounter_methods: {} entries", pokedb_methods.len());
-
-    let pokedb_versions = fetch_pokedb_json("versions")?;
+    let pokedb_versions = &snapshot.versions;
     eprintln!("  pokedb versions: {} entries", pokedb_versions.len());
-
-    let pokedb_encounters = fetch_pokedb_json("encounters")?;
+    let pokedb_encounters = &snapshot.encounters;
     eprintln!("  pokedb encounters: {} entries", pokedb_encounters.len());
 
     conn.execute_batch("PRAGMA foreign_keys=OFF;")?;
@@ -1489,13 +1672,13 @@ fn seed_pokedb_encounters(conn: &mut Connection) -> Result<()> {
     let region_map = build_region_map(&tx)?;
 
     // Step 1: Insert PokeDB locations that don't already exist
-    let location_id_map = seed_pokedb_locations(&tx, &pokedb_locations, &region_map)?;
+    let location_id_map = seed_pokedb_locations(&tx, pokedb_locations, &region_map)?;
 
     // Step 2: Insert PokeDB location areas
-    let location_area_id_map = seed_pokedb_location_areas(&tx, &pokedb_location_areas, &location_id_map)?;
+    let location_area_id_map = seed_pokedb_location_areas(&tx, pokedb_location_areas, &location_id_map)?;
 
     // Step 3: Insert PokeDB encounter methods
-    let method_id_map = seed_pokedb_methods(&tx, &pokedb_methods)?;
+    let method_id_map = seed_pokedb_methods(&tx, pokedb_methods)?;
 
     // Step 3b: Generate display names for any encounter methods missing them
     tx.execute_batch(
@@ -1505,19 +1688,20 @@ fn seed_pokedb_encounters(conn: &mut Connection) -> Result<()> {
     )?;
 
     // Step 4: Build version identifier -> version_id map
-    let version_id_map = build_version_map(&tx, &pokedb_versions)?;
+    let version_id_map = build_version_map(&tx, pokedb_versions)?;
 
     // Step 5: Build pokemon form identifier -> pokemon_id map
     let pokemon_id_map = build_pokemon_map(&tx)?;
 
     // Step 6: Find versions already covered by PokeAPI encounters (skip PokeDB dupes)
-    let pokeapi_versions = build_pokeapi_covered_versions(&tx)?;
+    let mut pokeapi_versions = build_pokeapi_covered_versions(&tx)?;
+    supersede_pokeapi_encounters(&tx, pokedb_encounters, &version_id_map, &mut pokeapi_versions)?;
     eprintln!("  pokeapi versions with encounters: {} (will skip PokeDB for these)", pokeapi_versions.len());
 
     // Step 7: Insert encounters (only for versions PokeAPI doesn't cover)
     let encounter_count = seed_pokedb_encounter_rows(
         &tx,
-        &pokedb_encounters,
+        pokedb_encounters,
         &location_area_id_map,
         &method_id_map,
         &version_id_map,
@@ -1532,7 +1716,7 @@ fn seed_pokedb_encounters(conn: &mut Connection) -> Result<()> {
     // meaningful rarity data. PokeDB provides rate_overall for these.
     let enriched = enrich_pokeapi_encounters_with_pokedb_rates(
         &tx,
-        &pokedb_encounters,
+        pokedb_encounters,
         &location_area_id_map,
         &method_id_map,
         &version_id_map,
@@ -1716,6 +1900,48 @@ fn build_pokeapi_covered_versions(tx: &rusqlite::Transaction) -> Result<std::col
         .filter_map(|r| r.ok())
         .collect();
     Ok(ids)
+}
+
+/// First generation whose PokeAPI encounters PokeDB replaces. PokeAPI has since added
+/// Sword/Shield encounters, but without PokeDB's weather, time and spawn-weight
+/// detail, so for these games PokeDB is the source and PokeAPI's rows are dropped.
+const POKEDB_AUTHORITATIVE_FROM_GENERATION: i64 = 8;
+
+/// Delete PokeAPI's encounters for each covered version of generation 8+ that PokeDB
+/// has encounters for, and stop treating it as covered so PokeDB's rows are inserted.
+fn supersede_pokeapi_encounters(
+    tx: &rusqlite::Transaction,
+    pokedb_encounters: &[serde_json::Value],
+    version_map: &HashMap<String, i64>,
+    covered: &mut std::collections::HashSet<i64>,
+) -> Result<()> {
+    let pokedb_versions: std::collections::HashSet<i64> = pokedb_encounters.iter()
+        .filter_map(|e| e["version_identifiers"].as_array())
+        .flatten()
+        .filter_map(|v| version_map.get(&v.as_str()?.to_lowercase()).copied())
+        .collect();
+    for version_id in pokedb_versions {
+        if !covered.contains(&version_id) {
+            continue;
+        }
+        let generation: i64 = tx.query_row(
+            "SELECT vg.generation_id FROM versions v JOIN version_groups vg ON vg.id = v.version_group_id \
+             WHERE v.id = ?1",
+            rusqlite::params![version_id],
+            |row| row.get(0),
+        )?;
+        if generation < POKEDB_AUTHORITATIVE_FROM_GENERATION {
+            continue;
+        }
+        tx.execute(
+            "DELETE FROM encounter_details WHERE encounter_id IN (SELECT id FROM encounters WHERE version_id = ?1)",
+            rusqlite::params![version_id],
+        )?;
+        let removed = tx.execute("DELETE FROM encounters WHERE version_id = ?1", rusqlite::params![version_id])?;
+        eprintln!("  pokeapi encounters replaced by pokedb for version {version_id}: {removed} rows");
+        covered.remove(&version_id);
+    }
+    Ok(())
 }
 
 fn build_version_map(
@@ -2626,4 +2852,66 @@ fn seed_za_encounters(conn: &mut Connection) -> Result<usize> {
 
     tx.commit()?;
     Ok(count)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn flatten(tables: serde_json::Value, slots: serde_json::Value, conds: serde_json::Value) -> Vec<serde_json::Value> {
+        flatten_pokedb_encounters(
+            tables.as_array().unwrap(), slots.as_array().unwrap(), conds.as_array().unwrap(), &[],
+        )
+    }
+
+    #[test]
+    fn weather_condition_rate_becomes_the_weather_detail_field() {
+        let rows = flatten(
+            json!([{"identifier": "t", "version_identifier": "sword", "location_area_identifier": "dusty-bowl",
+                    "encounter_method_identifier": "walking-tall-grass"}]),
+            json!([{"id": 7, "encounter_table_identifier": "t", "pokemon_form_identifier": "abomasnow-default",
+                    "min_level": 40, "max_level": 45}]),
+            json!([{"encounter_slot_id": 7, "encounter_condition_value_identifier": "weather-snow",
+                    "rate": "30.000", "rate_kind": "percent"}]),
+        );
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["weather_snow_rate"], "30%");
+        assert_eq!(rows[0]["levels"], "40-45");
+        assert_eq!(rows[0]["version_identifiers"], json!(["sword"]));
+    }
+
+    #[test]
+    fn dlc_content_pack_table_belongs_to_the_pack_version() {
+        let rows = flatten(
+            json!([{"identifier": "t", "version_identifier": "sword", "content_pack_version_group_identifier": "the-isle-of-armor",
+                    "location_area_identifier": "a", "encounter_method_identifier": "m"}]),
+            json!([{"id": 1, "encounter_table_identifier": "t", "pokemon_form_identifier": "pikachu-default", "min_level": 5}]),
+            json!([]),
+        );
+        assert_eq!(rows[0]["version_identifiers"], json!(["the-isle-of-armor-sword"]));
+        assert_eq!(rows[0]["levels"], "5");
+    }
+
+    #[test]
+    fn weight_slot_is_a_spawn_probability_and_alpha_levels_are_kept() {
+        let rows = flatten(
+            json!([{"identifier": "t", "version_identifier": "scarlet", "location_area_identifier": "a", "encounter_method_identifier": "m"}]),
+            json!([{"id": 1, "encounter_table_identifier": "t", "pokemon_form_identifier": "x-default", "min_level": 3, "max_level": 3,
+                    "rate": "20.000", "rate_kind": "weight", "alpha_min_level": 44, "alpha_max_level": 51}]),
+            json!([]),
+        );
+        assert_eq!(rows[0]["probability_overall"], "20");
+        assert_eq!(rows[0]["alpha_levels"], "44-51");
+    }
+
+    #[test]
+    fn bundled_za_encounters_are_not_taken_from_pokedb() {
+        let rows = flatten(
+            json!([{"identifier": "t", "version_identifier": "legends-za", "location_area_identifier": "a", "encounter_method_identifier": "m"}]),
+            json!([{"id": 1, "encounter_table_identifier": "t", "pokemon_form_identifier": "x-default", "min_level": 3}]),
+            json!([]),
+        );
+        assert!(rows.is_empty());
+    }
 }

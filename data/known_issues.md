@@ -98,3 +98,10 @@ Issues are referenced by the exploratory test skill so testers don't re-report k
 - **Games**: Legends: Arceus
 - **Detail**: Unown encounter method rendered as "Contact (Unown Reasearch Notes)" with "Reasearch" misspelled. Upstream PokeDB data issue.
 - **Found**: Round 12 (Tester T)
+
+### V005: Evolution chains list evolutions that don't exist in the queried game
+- **Status**: FIXED (`--game` filter)
+- **Source**: PokeAPI evolution chains are game-agnostic
+- **Games**: All (seen in Sword/Shield)
+- **Detail**: `pokemon evolutions scyther` lists Kleavor, and Dunsparce lists Dudunsparce, though neither exists in Sword/Shield. `pokemon evolutions <name> --game=<game>` now drops branches with no species in that game's regional Pokédexes, DLC dexes included (DLC version groups are mapped in `DLC_VERSION_GROUPS`). Games with no Pokédex data (GO, HOME) are not filtered. Evolution *methods* are still not game-aware: Magnezone shows "level up at Vast Poni Canyon" in every game.
+- **Found**: 2026-11-30 (SwSh expansion tracker)

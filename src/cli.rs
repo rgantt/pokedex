@@ -127,6 +127,9 @@ pub enum PokemonCommands {
     Evolutions {
         /// Pokémon name or national dex ID
         pokemon: String,
+        /// Only show evolutions obtainable in this game (per its regional Pokédexes, DLC included)
+        #[arg(long)]
+        game: Option<String>,
     },
     /// List all forms of a Pokémon
     Forms {

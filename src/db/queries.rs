@@ -532,6 +532,57 @@ fn build_evolution_node(conn: &Connection, species_id: i64, form_evo_map: &HashM
     })
 }
 
+/// DLC version groups whose Pokédexes extend a base game's. PokeAPI models
+/// DLC as separate version groups with no link back to the base game.
+const DLC_VERSION_GROUPS: &[(&str, &[&str])] = &[
+    ("sword-shield", &["the-isle-of-armor", "the-crown-tundra"]),
+    ("scarlet-violet", &["the-teal-mask", "the-indigo-disk"]),
+    ("legends-za", &["mega-dimension"]),
+];
+
+/// Species obtainable in a game, taken from the regional Pokédexes of the
+/// game's version group plus its DLC. Returns `None` when the game has no
+/// Pokédex data (e.g. GO, HOME), in which case callers should not filter.
+pub fn game_species_ids(conn: &Connection, game: &str) -> Result<Option<std::collections::HashSet<i64>>> {
+    let vg: Option<String> = conn.query_row(
+        "SELECT vg.name FROM version_groups vg WHERE vg.id = COALESCE( \
+           (SELECT version_group_id FROM games WHERE LOWER(name) = LOWER(?1)), \
+           (SELECT version_group_id FROM versions WHERE LOWER(name) = LOWER(?1)))",
+        params![game],
+        |row| row.get(0),
+    ).ok();
+    let Some(vg) = vg else { return Ok(None) };
+
+    let mut groups = vec![vg.clone()];
+    if let Some((_, dlc)) = DLC_VERSION_GROUPS.iter().find(|(base, _)| *base == vg) {
+        groups.extend(dlc.iter().map(|s| s.to_string()));
+    }
+    let placeholders = vec!["?"; groups.len()].join(",");
+    let sql = format!(
+        "SELECT DISTINCT pdn.species_id FROM pokemon_dex_numbers pdn \
+         JOIN pokedex_version_groups pvg ON pvg.pokedex_id = pdn.pokedex_id \
+         JOIN version_groups vg ON vg.id = pvg.version_group_id \
+         WHERE vg.name IN ({placeholders})"
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let ids: std::collections::HashSet<i64> = stmt
+        .query_map(rusqlite::params_from_iter(groups.iter()), |row| row.get(0))?
+        .filter_map(|r| r.ok())
+        .collect();
+    Ok(if ids.is_empty() { None } else { Some(ids) })
+}
+
+/// Drop evolution branches with no species in `keep`. The root is always kept.
+pub fn prune_evolution_tree(node: &mut EvolutionNode, keep: &std::collections::HashSet<i64>) {
+    fn any_kept(n: &EvolutionNode, keep: &std::collections::HashSet<i64>) -> bool {
+        keep.contains(&n.species_id) || n.children.iter().any(|c| any_kept(c, keep))
+    }
+    node.children.retain(|c| any_kept(c, keep));
+    for child in &mut node.children {
+        prune_evolution_tree(child, keep);
+    }
+}
+
 pub fn get_pokemon_forms(conn: &Connection, species_id: i64) -> Result<Vec<PokemonForm>> {
     let mut stmt = conn.prepare(
         "SELECT pf.id, pf.pokemon_id, pf.name, \

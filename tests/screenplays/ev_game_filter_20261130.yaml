@@ -1,0 +1,76 @@
+name: Evolution chains filtered by game
+persona: EV
+needs_seed: true
+mutates_collection: false
+description: >
+  `pokemon evolutions --game` drops branches that aren't in the game's
+  regional Pokédexes (DLC dexes included). Without it, Sword/Shield chains
+  listed later-generation evolutions like Kleavor and Dudunsparce.
+steps:
+  - name: Unfiltered Scyther chain includes Kleavor
+    command: pokedex pokemon evolutions scyther
+    assert:
+      exit_code: 0
+      array_len: {data.children: {min: 2, max: 2}}
+
+  - name: Shield Scyther chain drops Kleavor
+    command: pokedex pokemon evolutions scyther --game=shield
+    assert:
+      exit_code: 0
+      array_len: {data.children: {min: 1, max: 1}}
+      equals: {data.children.0.species_name: scizor}
+
+  - name: Legends Arceus Scyther chain keeps Kleavor
+    command: pokedex pokemon evolutions scyther --game=legends-arceus
+    assert:
+      exit_code: 0
+      array_len: {data.children: {min: 2, max: 2}}
+
+  - name: Shield Dunsparce has no evolutions
+    command: pokedex pokemon evolutions dunsparce --game=shield
+    assert:
+      exit_code: 0
+      array_len: {data.children: {min: 0, max: 0}}
+
+  - name: Shield Pawniard chain stops at Bisharp
+    command: pokedex pokemon evolutions pawniard --game=shield
+    assert:
+      exit_code: 0
+      array_len: {data.children.0.children: {min: 0, max: 0}}
+
+  - name: Scarlet Applin chain includes DLC Dipplin line
+    command: pokedex pokemon evolutions applin --game=scarlet
+    assert:
+      exit_code: 0
+      array_len: {data.children: {min: 3, max: 3}}
+
+  - name: Shield Applin chain has no Dipplin
+    command: pokedex pokemon evolutions applin --game=shield
+    assert:
+      exit_code: 0
+      array_len: {data.children: {min: 2, max: 2}}
+
+  - name: Red Eevee has only the three Gen 1 evolutions
+    command: pokedex pokemon evolutions eevee --game=red
+    assert:
+      exit_code: 0
+      array_len: {data.children: {min: 3, max: 3}}
+
+  - name: Species not in the game is an error
+    command: pokedex pokemon evolutions kleavor --game=shield
+    assert:
+      exit_code: 1
+      equals: {error.code: NOT_FOUND}
+      contains: {error.message: shield}
+
+  - name: Game without Pokédex data is not filtered
+    command: pokedex pokemon evolutions meltan --game=go
+    assert:
+      exit_code: 0
+      array_len: {data.children: {min: 1, max: 1}}
+
+  - name: Misspelled game suggests the right one
+    command: pokedex pokemon evolutions scyther --game=sheild
+    assert:
+      exit_code: 1
+      equals: {error.code: NOT_FOUND}

@@ -1,5 +1,5 @@
 # Declares pokedex's gate to testenv, so `testenv --suites gate <branch> pokedex` runs gate.sh.
-image = "docker.io/library/rust:1.99.1-bookworm"
+image = "docker.io/library/rust:1.101.0-bookworm"
 workdir = "/work"
 timeout = 600
 ci_entry = "bash gate.sh"
